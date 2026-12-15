@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Kitchen Frame</title>
+  <meta charset="utf-8">
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; cursor: none; }
+    img.ph {
+      position: fixed; left: 0; top: 0; width: 100%; height: 100%;
+      object-fit: contain; object-position: center center;
+      background: #000; opacity: 0;
+      transition: opacity 1.5s ease-in-out;
+      -webkit-user-select: none; user-select: none; pointer-events: none;
+    }
+    img.ph.on { opacity: 1; }
+  </style>
+</head>
+<body>
+  <img class="ph" id="ph0" alt="">
+  <img class="ph" id="ph1" alt="">
+  <script>
+  (function () {
+    var SHOW_MS = 15000;                     // each photo on screen ~15 s (incl. the 1.5 s fade-in)
+    var LIST_REFRESH_MS = 3 * 60 * 60 * 1000; // re-read the Drive folder every 3 hours
+    var RETRY_MS = 60 * 1000;                 // retry sooner if the list/photo could not be loaded
+    var layers = [document.getElementById('ph0'), document.getElementById('ph1')];
+    var front = -1;                           // which layer is visible (-1 = none yet)
+    var photos = {};                          // key -> {id, name, key}
+    var keys = [];                            // current folder contents (keys)
+    var queue = [];                           // shuffled play order
+    var lastShown = null;
+    var cache = {};                           // key -> data: URL
+    var loading = {};                         // key -> Promise
+    var timer = null, fails = 0;
+
+    var API = 'https://script.google.com/macros/s/AKfycbw5n_SSlR1o9vfFFpKWRdrgHwjXheTuxvzJWbwrylASo4p8kAW_FZnJLwTW__YPCthycw/exec';
+    var FETCH_TIMEOUT_MS = 60 * 1000;
+
+    // JSON from the Apps Script web app (plain GET, follows the googleusercontent redirect, no custom headers => no CORS preflight)
+    function call(fn, arg) {
+      var url = API + '?view=' + (fn === 'getFrameList' ? 'framelist' : 'frameimg') +
+                (arg !== undefined ? '&id=' + encodeURIComponent(arg) : '') + '&t=' + Date.now();
+      var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var to = ctl ? setTimeout(function () { ctl.abort(); }, FETCH_TIMEOUT_MS) : null;
+      return fetch(url, { method: 'GET', redirect: 'follow', cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+        .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
+        .then(function (j) { if (to) clearTimeout(to); return j; },
+              function (e) { if (to) clearTimeout(to); throw e; });
+    }
+
+    function shuffle(a) {
+      a = a.slice();
+      for (var i = a.length - 1; i > 0; i--) {
+        var j = Math.floor(Math.random() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t;
+      }
+      return a;
+    }
+
+    function refillQueue() {
+      queue = shuffle(keys);
+      // don't show the same photo twice in a row across reshuffles
+      if (queue.length > 1 && queue[0] === lastShown) { queue.push(queue.shift()); }
+    }
+
+    function nextKey() {
+      queue = queue.filter(function (k) { return !!photos[k]; });
+      if (!queue.length) refillQueue();
+      return queue.length ? queue.shift() : null;
+    }
+
+    function applyList(list) {
+      var fresh = {}, nk = [];
+      (list || []).forEach(function (p) { if (p && p.key && !fresh[p.key]) { fresh[p.key] = p; nk.push(p.key); } });
+      var added = nk.filter(function (k) { return !photos[k]; });
+      Object.keys(cache).forEach(function (k) { if (!fresh[k]) delete cache[k]; });
+      photos = fresh; keys = nk;
+      queue = queue.filter(function (k) { return !!photos[k]; });
+      // new photos (e.g. the biweekly swap) get into the rotation soon
+      shuffle(added).forEach(function (k) { queue.splice(Math.floor(Math.random() * (queue.length + 1)), 0, k); });
+    }
+
+    function refreshList() {
+      return call('getFrameList').then(function (res) {
+        if (res && res.ok) applyList(res.photos);
+        return !!(res && res.ok);
+      }, function () { return false; });
+    }
+
+    function loadPhoto(key) {
+      if (cache[key]) return Promise.resolve(cache[key]);
+      if (loading[key]) return loading[key];
+      var p = photos[key];
+      if (!p) return Promise.reject(new Error('gone'));
+      loading[key] = call('getFrameImage', p.id).then(function (res) {
+        delete loading[key];
+        if (!res || !res.ok || !res.data) throw new Error((res && res.error) || 'empty');
+        var url = 'data:' + (res.mime || 'image/jpeg') + ';base64,' + res.data;
+        if (photos[key]) cache[key] = url;
+        return url;
+      }, function (e) { delete loading[key]; throw e; });
+      return loading[key];
+    }
+
+    function show(url) {
+      return new Promise(function (resolve) {
+        var back = front === 0 ? 1 : 0, el = layers[back], done = false;
+        function finish() {
+          if (done) return; done = true;
+          el.onload = null; el.onerror = null;
+          el.classList.add('on');
+          if (front >= 0 && front !== back) layers[front].classList.remove('on');
+          front = back;
+          resolve();
+        }
+        el.onload = finish;
+        el.onerror = function () { done = true; resolve(); };
+        el.src = url;
+        if (el.complete && el.naturalWidth) finish();
+      });
+    }
+
+    function schedule(ms) { if (timer) clearTimeout(timer); timer = setTimeout(step, ms); }
+
+    function step() {
+      var key = nextKey();
+      if (!key) { // nothing in the folder (or list not loaded yet)
+        refreshList().then(function () { schedule(keys.length ? 0 : RETRY_MS); });
+        return;
+      }
+      loadPhoto(key).then(function (url) {
+        fails = 0;
+        lastShown = key;
+        return show(url);
+      }).then(function () {
+        // preload the upcoming photo while this one is on screen
+        var upcoming = queue.filter(function (k) { return !!photos[k]; })[0];
+        if (upcoming) loadPhoto(upcoming).catch(function () {});
+        schedule(SHOW_MS);
+      }, function () {
+        fails++;
+        schedule(fails > keys.length ? RETRY_MS : 1000);
+      });
+    }
+
+    refreshList().then(function () { step(); });
+    setInterval(refreshList, LIST_REFRESH_MS);
+  })();
+  </script>
+</body>
+</html>
